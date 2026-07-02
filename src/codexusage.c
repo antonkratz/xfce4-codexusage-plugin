@@ -31,7 +31,6 @@ typedef struct {
     GtkWidget *five_bar;
     GtkWidget *weekly_label;
     GtkWidget *weekly_bar;
-    GtkWidget *credits_box;
     gchar *auth_file;
     gchar *manual_token;
     gchar *base_url;
@@ -303,23 +302,6 @@ static void set_window(GtkWidget *label, GtkWidget *bar, const gchar *name, cons
     gtk_progress_bar_set_text(GTK_PROGRESS_BAR(bar), bar_text);
 }
 
-static void clear_container(GtkWidget *container)
-{
-    GList *children = gtk_container_get_children(GTK_CONTAINER(container));
-    for (GList *iter = children; iter != NULL; iter = iter->next) {
-        gtk_widget_destroy(GTK_WIDGET(iter->data));
-    }
-    g_list_free(children);
-}
-
-static void add_credit_pill(CodexUsagePlugin *self, const gchar *text)
-{
-    GtkWidget *label = gtk_label_new(text);
-    gtk_widget_set_name(label, "codex-credit-pill");
-    gtk_style_context_add_class(gtk_widget_get_style_context(label), "codex-credit-pill");
-    gtk_box_pack_start(GTK_BOX(self->credits_box), label, FALSE, FALSE, 0);
-}
-
 static void codex_usage_apply_snapshot(CodexUsagePlugin *self, UsageSnapshot *snapshot)
 {
     if (self->disposed) {
@@ -333,26 +315,22 @@ static void codex_usage_apply_snapshot(CodexUsagePlugin *self, UsageSnapshot *sn
 
     set_window(self->five_label, self->five_bar, "5h", &snapshot->five_hour);
     set_window(self->weekly_label, self->weekly_bar, "Weekly", &snapshot->weekly);
-    clear_container(self->credits_box);
 
+    g_autoptr(GString) tooltip = g_string_new(NULL);
     if (snapshot->credit_expiries->len == 0 && snapshot->available_count == 0) {
-        add_credit_pill(self, "0 resets");
+        g_string_append(tooltip, "Banked resets: 0");
     } else if (snapshot->credit_expiries->len == 0) {
-        g_autofree gchar *text = g_strdup_printf("%u resets", snapshot->available_count);
-        add_credit_pill(self, text);
+        g_string_append_printf(tooltip, "Banked resets: %u", snapshot->available_count);
     } else {
+        g_string_append_printf(tooltip, "Banked resets: %u", snapshot->credit_expiries->len);
         for (guint index = 0; index < snapshot->credit_expiries->len; index++) {
             const gchar *expiry = g_ptr_array_index(snapshot->credit_expiries, index);
             g_autofree gchar *date = format_expiry(expiry);
-            g_autofree gchar *text = g_strdup_printf("Reset %u %s", index + 1, date);
-            add_credit_pill(self, text);
+            g_string_append_printf(tooltip, "\nReset %u expires %s", index + 1, date);
         }
     }
 
-    g_autoptr(GDateTime) now = g_date_time_new_now_local();
-    g_autofree gchar *time = g_date_time_format(now, "%H:%M");
-    g_autofree gchar *status = g_strdup_printf("Updated %s", time);
-    gtk_widget_set_tooltip_text(self->box, status);
+    gtk_widget_set_tooltip_text(self->box, tooltip->str);
     gtk_widget_show_all(self->box);
 }
 
@@ -591,7 +569,6 @@ static void codex_usage_construct(XfcePanelPlugin *plugin)
     self->five_bar = gtk_progress_bar_new();
     self->weekly_label = gtk_label_new("Weekly");
     self->weekly_bar = gtk_progress_bar_new();
-    self->credits_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
 
     gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(self->five_bar), TRUE);
     gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(self->weekly_bar), TRUE);
@@ -600,24 +577,6 @@ static void codex_usage_construct(XfcePanelPlugin *plugin)
     gtk_label_set_xalign(GTK_LABEL(self->five_label), 0.0);
     gtk_label_set_xalign(GTK_LABEL(self->weekly_label), 0.0);
     gtk_widget_set_tooltip_text(self->box, "Loading");
-
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(
-        provider,
-        ".codex-credit-pill {"
-        "  border-radius: 8px;"
-        "  padding: 1px 6px;"
-        "  background-color: alpha(@theme_selected_bg_color, 0.25);"
-        "}",
-        -1,
-        NULL
-    );
-    gtk_style_context_add_provider_for_screen(
-        gdk_screen_get_default(),
-        GTK_STYLE_PROVIDER(provider),
-        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
-    );
-    g_object_unref(provider);
 
     GtkWidget *five_group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     GtkWidget *weekly_group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
@@ -628,7 +587,6 @@ static void codex_usage_construct(XfcePanelPlugin *plugin)
 
     gtk_box_pack_start(GTK_BOX(self->box), five_group, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(self->box), weekly_group, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(self->box), self->credits_box, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(plugin), self->box);
 
     xfce_panel_plugin_menu_show_configure(plugin);
