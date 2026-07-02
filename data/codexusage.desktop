@@ -1,0 +1,10 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Encoding=UTF-8
+Name=Codex Usage
+Comment=Show Codex 5-hour, weekly, and reset-credit status
+Icon=utilities-system-monitor
+X-XFCE-Module=codexusage
+X-XFCE-API=2.0
+X-XFCE-Internal=FALSE
+X-XFCE-Unique=FALSE
