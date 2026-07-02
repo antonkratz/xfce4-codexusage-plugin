@@ -8,7 +8,7 @@ It shows:
 - Weekly Codex usage as a progress bar.
 - Banked reset credits as small pills with expiration dates.
 
-The plugin reads `~/.codex/auth.json` by default and uses `tokens.access_token`. In the plugin properties, you can set a different auth file, paste a bearer token, change the base URL, or change the refresh interval.
+The plugin reads `~/.codex/auth.json` by default and uses `tokens.access_token`. In the plugin properties, you can set a different auth file, paste a bearer token, change the base URL, or change the usage refresh interval. Banked reset details are cached and refreshed once per day.
 
 ## Build
 

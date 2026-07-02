@@ -7,6 +7,7 @@
 
 #define DEFAULT_BASE_URL "https://chatgpt.com/backend-api"
 #define DEFAULT_REFRESH_SECONDS 300
+#define CREDIT_REFRESH_SECONDS 86400
 
 typedef struct {
     gdouble used_percent;
@@ -21,6 +22,7 @@ typedef struct {
     LimitWindow weekly;
     guint available_count;
     GPtrArray *credit_expiries;
+    gboolean credits_updated;
 } UsageSnapshot;
 
 typedef struct {
@@ -36,6 +38,10 @@ typedef struct {
     gchar *base_url;
     guint refresh_seconds;
     guint refresh_source;
+    guint available_count;
+    GPtrArray *credit_expiries;
+    gint64 last_credit_fetch;
+    gboolean credits_loaded;
     gboolean disposed;
 } CodexUsagePlugin;
 
@@ -57,6 +63,7 @@ static void codex_usage_unref(CodexUsagePlugin *self)
     g_free(self->auth_file);
     g_free(self->manual_token);
     g_free(self->base_url);
+    g_clear_pointer(&self->credit_expiries, g_ptr_array_unref);
     g_free(self);
 }
 
@@ -233,6 +240,7 @@ static gboolean parse_reset_credits(const gchar *json, UsageSnapshot *snapshot, 
     snapshot->available_count = json_int_or(object, "available_count", snapshot->available_count);
     JsonArray *credits = json_object_has_member(object, "credits") ? json_object_get_array_member(object, "credits") : NULL;
     if (credits == NULL) {
+        snapshot->credits_updated = TRUE;
         return TRUE;
     }
 
@@ -249,6 +257,7 @@ static gboolean parse_reset_credits(const gchar *json, UsageSnapshot *snapshot, 
         }
     }
 
+    snapshot->credits_updated = TRUE;
     return TRUE;
 }
 
@@ -316,15 +325,29 @@ static void codex_usage_apply_snapshot(CodexUsagePlugin *self, UsageSnapshot *sn
     set_window(self->five_label, self->five_bar, "5h", &snapshot->five_hour);
     set_window(self->weekly_label, self->weekly_bar, "Weekly", &snapshot->weekly);
 
-    g_autoptr(GString) tooltip = g_string_new(NULL);
-    if (snapshot->credit_expiries->len == 0 && snapshot->available_count == 0) {
-        g_string_append(tooltip, "Banked resets: 0");
-    } else if (snapshot->credit_expiries->len == 0) {
-        g_string_append_printf(tooltip, "Banked resets: %u", snapshot->available_count);
-    } else {
-        g_string_append_printf(tooltip, "Banked resets: %u", snapshot->credit_expiries->len);
+    if (snapshot->credits_updated) {
+        g_ptr_array_set_size(self->credit_expiries, 0);
         for (guint index = 0; index < snapshot->credit_expiries->len; index++) {
             const gchar *expiry = g_ptr_array_index(snapshot->credit_expiries, index);
+            g_ptr_array_add(self->credit_expiries, g_strdup(expiry));
+        }
+        self->available_count = snapshot->available_count;
+        self->last_credit_fetch = g_get_real_time() / G_USEC_PER_SEC;
+        self->credits_loaded = TRUE;
+        codex_usage_save(self);
+    }
+
+    g_autoptr(GString) tooltip = g_string_new(NULL);
+    if (!self->credits_loaded) {
+        g_string_append(tooltip, "Banked resets: loading");
+    } else if (self->credit_expiries->len == 0 && self->available_count == 0) {
+        g_string_append(tooltip, "Banked resets: 0");
+    } else if (self->credit_expiries->len == 0) {
+        g_string_append_printf(tooltip, "Banked resets: %u", self->available_count);
+    } else {
+        g_string_append_printf(tooltip, "Banked resets: %u", self->credit_expiries->len);
+        for (guint index = 0; index < self->credit_expiries->len; index++) {
+            const gchar *expiry = g_ptr_array_index(self->credit_expiries, index);
             g_autofree gchar *date = format_expiry(expiry);
             g_string_append_printf(tooltip, "\nReset %u expires %s", index + 1, date);
         }
@@ -338,6 +361,7 @@ typedef struct {
     gchar *auth_file;
     gchar *manual_token;
     gchar *base_url;
+    gboolean fetch_credits;
 } FetchRequest;
 
 static void fetch_request_free(FetchRequest *request)
@@ -362,7 +386,6 @@ static void fetch_usage_task(GTask *task, gpointer source_object, gpointer task_
     }
 
     g_autofree gchar *usage_url = join_url(request->base_url, "/wham/usage");
-    g_autofree gchar *credits_url = join_url(request->base_url, "/wham/rate-limit-reset-credits");
     g_autofree gchar *usage_json = http_get_json(usage_url, token, &error);
     if (usage_json == NULL || !parse_usage(usage_json, snapshot, &error)) {
         snapshot->error = g_strdup(error->message);
@@ -370,9 +393,12 @@ static void fetch_usage_task(GTask *task, gpointer source_object, gpointer task_
         return;
     }
 
-    g_autofree gchar *credits_json = http_get_json(credits_url, token, &error);
-    if (credits_json == NULL || !parse_reset_credits(credits_json, snapshot, &error)) {
-        g_clear_error(&error);
+    if (request->fetch_credits) {
+        g_autofree gchar *credits_url = join_url(request->base_url, "/wham/rate-limit-reset-credits");
+        g_autofree gchar *credits_json = http_get_json(credits_url, token, &error);
+        if (credits_json == NULL || !parse_reset_credits(credits_json, snapshot, &error)) {
+            g_clear_error(&error);
+        }
     }
 
     g_task_return_pointer(task, snapshot, (GDestroyNotify)usage_snapshot_free);
@@ -400,6 +426,8 @@ static void codex_usage_refresh(CodexUsagePlugin *self)
     request->auth_file = g_strdup(self->auth_file);
     request->manual_token = g_strdup(self->manual_token);
     request->base_url = g_strdup(self->base_url);
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    request->fetch_credits = !self->credits_loaded || now - self->last_credit_fetch >= CREDIT_REFRESH_SECONDS;
 
     g_autoptr(GTask) task = g_task_new(NULL, NULL, fetch_usage_done, codex_usage_ref(self));
     g_task_set_task_data(task, request, (GDestroyNotify)fetch_request_free);
@@ -434,6 +462,19 @@ static void codex_usage_load(CodexUsagePlugin *self)
     self->manual_token = g_strdup(xfce_rc_read_entry(rc, "manual_token", ""));
     self->base_url = g_strdup(xfce_rc_read_entry(rc, "base_url", DEFAULT_BASE_URL));
     self->refresh_seconds = xfce_rc_read_int_entry(rc, "refresh_seconds", DEFAULT_REFRESH_SECONDS);
+    self->available_count = xfce_rc_read_int_entry(rc, "available_count", 0);
+    const gchar *last_credit_fetch = xfce_rc_read_entry(rc, "last_credit_fetch", "0");
+    self->last_credit_fetch = g_ascii_strtoll(last_credit_fetch, NULL, 10);
+    const gchar *cached_expiries = xfce_rc_read_entry(rc, "credit_expiries", "");
+    if (cached_expiries[0] != '\0') {
+        g_auto(GStrv) expiries = g_strsplit(cached_expiries, ",", -1);
+        for (gchar **expiry = expiries; *expiry != NULL; expiry++) {
+            if ((*expiry)[0] != '\0') {
+                g_ptr_array_add(self->credit_expiries, g_strdup(*expiry));
+            }
+        }
+    }
+    self->credits_loaded = self->last_credit_fetch > 0;
     xfce_rc_close(rc);
 }
 
@@ -454,6 +495,17 @@ static void codex_usage_save(CodexUsagePlugin *self)
     xfce_rc_write_entry(rc, "manual_token", self->manual_token);
     xfce_rc_write_entry(rc, "base_url", self->base_url);
     xfce_rc_write_int_entry(rc, "refresh_seconds", self->refresh_seconds);
+    xfce_rc_write_int_entry(rc, "available_count", self->available_count);
+    g_autofree gchar *last_credit_fetch = g_strdup_printf("%" G_GINT64_FORMAT, self->last_credit_fetch);
+    xfce_rc_write_entry(rc, "last_credit_fetch", last_credit_fetch);
+    g_autoptr(GString) expiries = g_string_new(NULL);
+    for (guint index = 0; index < self->credit_expiries->len; index++) {
+        if (index > 0) {
+            g_string_append_c(expiries, ',');
+        }
+        g_string_append(expiries, g_ptr_array_index(self->credit_expiries, index));
+    }
+    xfce_rc_write_entry(rc, "credit_expiries", expiries->str);
     xfce_rc_close(rc);
 }
 
@@ -465,14 +517,26 @@ static void properties_response(GtkDialog *dialog, gint response_id, gpointer us
         GtkWidget *token_entry = g_object_get_data(G_OBJECT(dialog), "token-entry");
         GtkWidget *base_entry = g_object_get_data(G_OBJECT(dialog), "base-entry");
         GtkWidget *refresh_spin = g_object_get_data(G_OBJECT(dialog), "refresh-spin");
+        const gchar *auth_file = gtk_entry_get_text(GTK_ENTRY(auth_entry));
+        const gchar *manual_token = gtk_entry_get_text(GTK_ENTRY(token_entry));
+        const gchar *base_url = gtk_entry_get_text(GTK_ENTRY(base_entry));
+        gboolean auth_changed = g_strcmp0(self->auth_file, auth_file) != 0
+            || g_strcmp0(self->manual_token, manual_token) != 0
+            || g_strcmp0(self->base_url, base_url) != 0;
 
         g_free(self->auth_file);
         g_free(self->manual_token);
         g_free(self->base_url);
-        self->auth_file = g_strdup(gtk_entry_get_text(GTK_ENTRY(auth_entry)));
-        self->manual_token = g_strdup(gtk_entry_get_text(GTK_ENTRY(token_entry)));
-        self->base_url = g_strdup(gtk_entry_get_text(GTK_ENTRY(base_entry)));
+        self->auth_file = g_strdup(auth_file);
+        self->manual_token = g_strdup(manual_token);
+        self->base_url = g_strdup(base_url);
         self->refresh_seconds = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(refresh_spin));
+        if (auth_changed) {
+            self->available_count = 0;
+            g_ptr_array_set_size(self->credit_expiries, 0);
+            self->last_credit_fetch = 0;
+            self->credits_loaded = FALSE;
+        }
         codex_usage_save(self);
         codex_usage_schedule(self);
         codex_usage_refresh(self);
@@ -562,6 +626,7 @@ static void codex_usage_construct(XfcePanelPlugin *plugin)
     self->manual_token = g_strdup("");
     self->base_url = g_strdup(DEFAULT_BASE_URL);
     self->refresh_seconds = DEFAULT_REFRESH_SECONDS;
+    self->credit_expiries = g_ptr_array_new_with_free_func(g_free);
 
     self->box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_container_set_border_width(GTK_CONTAINER(self->box), 3);
