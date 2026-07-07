@@ -1,3 +1,5 @@
+![XFCE Codex Usage Panel Plugin](Untitled.png)
+
 # XFCE Codex Usage Panel Plugin
 
 This adds a normal XFCE panel item named **Codex Usage**. Add or remove it through the XFCE panel item list.
